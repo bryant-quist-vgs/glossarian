@@ -13,12 +13,25 @@ scope, or a slug on no heading. The link-integrity complement of ``glossary_form
 Several glossaries may coexist in one tree (v3); each link is checked against the one its
 path names. ``--glossary PATH`` narrows the report to the references that target that file.
 
+A glossary file is named ``glossary.md`` or ``<name>_glossary.md`` (v4), so one directory can
+hold several. A ``<name>_glossary.md#<slug>`` link is a reference when its path stays inside
+the linking file's repository and names either no file (``missing-glossary``) or a glossary
+that declares ``governs``; a URL, a path out of the repository, and an existing file that is
+not such a glossary are not references and are never reported (contract behavior 2b).
+
+A glossary may import others (v4, ``glossarian.imports``). A document may then link to a
+glossary that a glossary governing the document imports, so a shared glossary can govern
+only its own directory and still be linked from the whole project. A link that misses
+because its term lives in a glossary the target imports is still unresolved, and carries a
+hint naming that glossary.
+
 Read-only except for one optional, never-overwriting ``--json FILE`` artifact. Never edits
 any documentation or glossary file. The exit code is the load-bearing signal:
   0 = every reference resolves · 1 = read OK but one or more do not ·
   2 = path/JSON-target/usage error.
 
-Built against contract v3 (v2 + path resolution, scope check, multi-glossary report).
+Built against contract v4: v3 + imports extend who may link, moved-term hints,
+``<name>_glossary.md`` file names.
 Companion contract: contracts/gather_reference_terms_contract.md
 Tests:              tests/test_gather_reference_terms.py
 """
@@ -33,8 +46,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
-from glossarian import github_slug, model, scope
+from glossarian import github_slug, imports, model, scope
 
 DEFAULT_DOCS_ROOT = "docs"
 DEFAULT_VERBOSE_N = 3
@@ -42,13 +56,27 @@ DEFAULT_VERBOSE_N = 3
 # The framed-block rule rendered above/below each --verbose source-context window.
 _FRAME = "    " + "-" * 26
 
-# An inbound glossary reference: an optional path prefix ending in `glossary.md`, then
-# `#<fragment>`. The fragment runs to the first link-terminating character (whitespace, a
-# paren/bracket/angle, a quote, a backtick, or `#`). The leading negative lookbehind keeps
-# `myglossary.md#x` from matching as a bare `glossary.md#x` (basename must be exact). The
-# path prefix (`./`, `../`, `sub/`, ...) is resolved against the linking file's directory (v3).
-_LINK_CHARS = r"[^\s()<>\"'`#\[\]]"
-_GLOSSARY_REF = re.compile(rf"(?<![\w.\-])(?P<prefix>(?:{_LINK_CHARS}*/)?)glossary\.md#(?P<frag>{_LINK_CHARS}+)")
+# An inbound glossary reference: an optional path prefix, a glossary file name (`glossary.md`
+# or `<name>_glossary.md`, the rule of `imports.is_glossary_name`), then `#<fragment>`. The
+# name is `imports.GLOSSARY_NAME_PATTERN`, the same expression the predicate uses. The
+# fragment runs to the first link-terminating character (whitespace, a paren/bracket/angle, a
+# quote, a backtick, `#`, or NUL). The leading negative lookbehind keeps `myglossary.md#x` from
+# matching as a bare `glossary.md#x`, and makes a `<name>` start where its run of name
+# characters starts. The path prefix (`./`, `../`, `sub/`, ...) is resolved against the linking file's
+# directory (v3).
+_LINK_CHARS = r"[^\s()<>\"'`#\[\]\x00]"
+_GLOSSARY_REF = re.compile(
+    rf"(?<![\w.\-])(?P<prefix>(?:{_LINK_CHARS}*/)?)(?P<name>{imports.GLOSSARY_NAME_PATTERN})#(?P<frag>{_LINK_CHARS}+)"
+)
+
+_REF_LITERAL = "glossary.md#"  # every reference holds this text
+
+# What may stand directly before a `<name>_glossary.md` link: the start of the line, whitespace,
+# a character that cannot be part of a link other than `#` (`(`, `<`, a quote, ...), or one of
+# `:` `=` `*` `|`. Anything else (`%`, `+`, `#`, ...) means the match is the tail of a longer
+# path or URL.
+_LINK_LEAD = re.compile(r"[\s()<>\"'`\[\]\x00:=*|]")
+
 
 _NUMBERISH = re.compile(r"-?\d+")
 
@@ -79,6 +107,7 @@ class Reference:
     file: str
     line: int
     status: str  # one of the statuses above
+    hint: str | None = None  # v4: where an unresolved slug is defined, when an import defines it
 
 
 @dataclass
@@ -115,6 +144,10 @@ class GlossaryInfo:
     governs: str | None = None  # the raw `governs` value, when declared
     scope: Path | None = None  # the resolved scope directory, when valid
     error: str | None = None  # why the scope is invalid, when it is
+    imports: list[str] = field(default_factory=list)  # v4: display paths of every glossary it imports
+    imported_terms: dict[str, str] = field(default_factory=dict)  # v4: term slug -> importing-side display path
+    unreadable: Exception | None = None  # the read or decode error, when the file could not be read
+    opened: bool = False  # the file was read (so every path that reaches it describes the same glossary)
 
 
 @dataclass
@@ -159,15 +192,17 @@ Usage: glossarian-gather [DOCS_ROOT] [--glossary PATH] [--repo-root DIR] [--fail
                          [--terms-only | --verbose [N]] [--json [FILE]] [--debug] [--quiet]
        glossarian-gather -h | --help
 
-Resolve inbound glossary.md#slug links under DOCS_ROOT (default docs/). Each link's path is
-resolved relative to the file holding it; the linking file must lie inside the scope that
-glossary governs (`governs:` under its ## Governance), and the slug must match one of the
-glossary's headings. Read-only except for --json FILE (never overwrites).
+Resolve inbound glossary.md#slug and <name>_glossary.md#slug links under DOCS_ROOT (default
+docs/). Each link's path is resolved relative to the file holding it; the linking file must
+lie inside the scope that glossary governs (`governs:` under its ## Governance), and the
+slug must match one of the glossary's headings. Read-only except for --json FILE (never
+overwrites).
 
 Options:
   --glossary PATH   report only the references that target this glossary file
-  --repo-root DIR   the repository root a `governs` scope may not escape (default: the
-                    nearest ancestor of each glossary containing `.git`)
+  --repo-root DIR   the repository root: no `governs` scope, import, <name>_glossary.md
+                    link, or symlinked link target may leave it (default: the nearest
+                    ancestor containing `.git`)
   --failures        list only unresolved terms
   --terms-only      term names only, no file:line references (excludes --verbose)
   --verbose [N]     quote N source lines of context around each reference (default 3)
@@ -241,14 +276,78 @@ def _parse_args(argv: list[str]) -> Args:
 # --------------------------------------------------------------------------- #
 
 
-def _load_glossary(display: str, path: Path, repo_root: Path | None, dbg: Callable[[str], None]) -> GlossaryInfo:
-    """Read one linked glossary: its anchors and its governed scope (or why it has none)."""
+def _stored_as_written(path: Path) -> bool:
+    """Whether `path`'s directory holds an entry spelled exactly like its last component. A
+    directory that cannot be listed counts as holding it (the read reports any problem)."""
+    try:
+        return path.name in os.listdir(path.parent)
+    except OSError:
+        return True
+
+
+def _symlink_on_the_way(doc_dir: Path, target: Path) -> Path | None:
+    """The first symlink a link's path descends through (the one nearest the linking file), or None.
+
+    Only the components below the directory where the link stops climbing (`..`) are looked
+    at, so a symlink above the linking file (a checkout reached through `/tmp`) does not count.
+    """
+    start, end = os.path.abspath(doc_dir), os.path.abspath(target)
+    try:
+        cur = Path(os.path.commonpath([start, end]))
+    except ValueError:  # no common ancestor (another drive)
+        return None
+    for part in Path(os.path.relpath(end, cur)).parts:
+        if part in (".", ".."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            # Everything after it is wherever it leads; the file reached is held to this one.
+            return cur
+    return None
+
+
+def _load_glossary(
+    display: str, path: Path, repo_root: Path | None, symlink: Path | None, dbg: Callable[[str], None]
+) -> GlossaryInfo:
+    """Read one linked glossary: its anchors and its governed scope (or why it has none).
+
+    `path` is the link's path as written (normalized); `symlink` is the first symlink that
+    path descends through, when there is one.
+    """
     if not path.is_file():
         dbg(f"glossary {display}: missing")
         return GlossaryInfo(path=display, exists=False)
-    gtext = path.read_text(encoding="utf-8")
+    real = path.resolve()
+    may_list = True
+    if symlink is not None:
+        # The file a symlink leads to must itself have a glossary file name and lie inside the
+        # repository that holds the symlink. Anything else is not opened (the same rule as an
+        # import and as the behavior-4b walk). With no repository root only the name is checked.
+        root = repo_root.resolve() if repo_root is not None else scope.find_repo_root(symlink.parent)
+        if not imports.is_glossary_name(real.name) or (root is not None and not real.is_relative_to(root)):
+            dbg(f"glossary {display}: reached through the symlink {symlink}, to {real}; not opened")
+            return GlossaryInfo(
+                path=display,
+                exists=True,
+                error=(
+                    f"reached through a symlink to {real}, which is not a file named `glossary.md` or "
+                    "`<name>_glossary.md` inside the repository root"
+                ),
+            )
+        may_list = root is not None and path.parent.resolve().is_relative_to(root)
+    if path.name != imports.GLOSSARY_BASENAME and may_list and not _stored_as_written(path):
+        # A case-insensitive filesystem matched another spelling; on GitHub the link is broken.
+        dbg(f"glossary {display}: stored under another spelling; missing")
+        return GlossaryInfo(path=display, exists=False)
+    try:
+        gtext = real.read_text(encoding="utf-8", newline="")
+    except (OSError, UnicodeDecodeError) as exc:
+        # The caller decides: a `glossary.md` link ends the run (exit 2); a `<name>_glossary.md`
+        # link is not a reference (behavior 2b).
+        dbg(f"glossary {display}: cannot be read as UTF-8 text")
+        return GlossaryInfo(path=display, exists=True, error="cannot be read as UTF-8 text", unreadable=exc)
     gmodel = model.parse(gtext)
-    info = GlossaryInfo(path=display, exists=True)
+    info = GlossaryInfo(path=display, exists=True, opened=True)
     if gmodel.frontmatter.get("id") != "glossary":
         info.error = "front matter does not declare `id: glossary`"
         dbg(f"glossary {display}: not a glossary")
@@ -264,8 +363,61 @@ def _load_glossary(display: str, path: Path, repo_root: Path | None, dbg: Callab
             info.scope = scope.resolve_scope(path, governs, repo_root)
         except scope.ScopeError as exc:
             info.error = str(exc)
-    dbg(f"glossary {display}: {len(info.anchors)} heading anchors; scope={info.scope} error={info.error}")
+    # v4: the glossaries it imports, and which of them defines each imported term (for hints).
+    graph = imports.load(path, text=gtext, repo_root=repo_root)
+    for node in graph.closure(graph.entry):
+        info.imports.append(str(node.path))
+        for block in node.model.definition_blocks:
+            if isinstance(block, model.TermBlock):
+                info.imported_terms.setdefault(block.slug, str(node.path))
+    dbg(
+        f"glossary {display}: {len(info.anchors)} heading anchors; scope={info.scope} "
+        f"error={info.error} imports={info.imports}"
+    )
     return info
+
+
+def _importing_scopes(
+    root: Path, repo_root: Path | None, dbg: Callable[[str], None]
+) -> list[tuple[Path, frozenset[Path]]]:
+    """Every glossary under `root` that imports others: (its governed scope, the resolved paths
+    of every glossary it imports, directly or transitively).
+
+    Walks `root` for files with a glossary file name (`glossary.md` or `<name>_glossary.md`),
+    skipping dot-directories and never following a directory symlink. Such a file that is a
+    symlink to a file outside `root`, or to a file with no glossary file name, is not opened. A
+    file that is not a glossary, declares no imports, or has no valid `governs` scope
+    contributes nothing.
+    """
+    found: list[tuple[Path, frozenset[Path]]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(f for f in filenames if imports.is_glossary_name(f)):
+            gpath = Path(dirpath) / name
+            real = gpath.resolve()
+            if not imports.is_glossary_name(real.name) or not real.is_relative_to(root):
+                dbg(f"importing-glossary walk: skip {gpath} (a symlink out of {root} or to another file)")
+                continue
+            try:
+                gtext = real.read_text(encoding="utf-8", newline="")
+            except OSError, UnicodeDecodeError:
+                continue
+            gmodel = model.parse(gtext)
+            if gmodel.frontmatter.get("id") != "glossary" or not imports.declared_imports(gmodel):
+                continue
+            governs = gmodel.governance.fields.get(scope.GOVERNS_KEY)
+            if governs is None:
+                continue
+            try:
+                governed = scope.resolve_scope(gpath, governs, repo_root)
+            except scope.ScopeError:
+                continue
+            graph = imports.load(gpath, text=gtext, repo_root=repo_root)
+            imported = frozenset(node.real for node in graph.closure(graph.entry))
+            if imported:
+                dbg(f"importing glossary {gpath}: governs {governed}, imports {len(imported)}")
+                found.append((governed, imported))
+    return found
 
 
 def _scan(
@@ -273,51 +425,112 @@ def _scan(
 ) -> tuple[Findings, dict[str, list[str]]]:
     """Build the findings and a per-file line cache (for --verbose context)."""
     filter_real = Path(glossary_filter).resolve() if glossary_filter is not None else None
-    glossaries: dict[str, GlossaryInfo] = {}  # display path -> info
-    real_to_display: dict[Path, str] = {}
-    references: dict[tuple[str, str], dict[tuple[str, int], str]] = {}
+    glossaries: dict[str, GlossaryInfo] = {}  # display path -> info, for every referenced glossary
+    # (path as written, first symlink it descends through) -> info: each written path is judged
+    # by its own rules (symlinks, spelling), so no link's status depends on which link came first.
+    loaded: dict[tuple[str, Path | None], GlossaryInfo] = {}
+    symlinks: dict[tuple[Path, str], Path | None] = {}  # (linking file's directory, written path) -> symlink
+    real_to_display: dict[Path, str] = {}  # an opened file -> the first referenced path that reached it
+    references: dict[tuple[str, str], dict[tuple[str, int], tuple[str, str | None]]] = {}
     file_lines: dict[str, list[str]] = {}
     scanned: list[str] = []
+    importing: dict[Path, list[tuple[Path, frozenset[Path]]]] = {}  # repository root -> importing glossaries
+
+    doc_roots: dict[Path, Path | None] = {}  # a linking file's directory -> its repository root
+
+    def root_of(doc: Path) -> Path | None:
+        """The repository root of a linking file: `--repo-root`, else the nearest `.git` above it."""
+        if doc.parent not in doc_roots:
+            doc_roots[doc.parent] = repo_root.resolve() if repo_root is not None else scope.find_repo_root(doc.parent)
+        return doc_roots[doc.parent]
+
+    def governed_through_import(doc: Path, target_real: Path) -> bool:
+        """True when a glossary that governs `doc` imports the glossary at `target_real` (v4)."""
+        root = root_of(doc)
+        if root is None:
+            return False
+        if root not in importing:
+            importing[root] = _importing_scopes(root, repo_root, dbg)
+        return any(
+            target_real in imported and scope.governs_path(governed, doc) for governed, imported in importing[root]
+        )
 
     for path in sorted(docs_root.rglob("*.md"), key=str):
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", newline="")
         if model.parse(text).frontmatter.get("archived", "").strip().lower() == "true":
             dbg(f"skip archived: {path}")
             continue
         fkey = str(path)
         scanned.append(fkey)
-        lines = text.splitlines()
+        lines = model.split_lines(text)
         file_lines[fkey] = lines
         for lineno, raw in enumerate(lines, start=1):
+            if _REF_LITERAL not in raw:  # no reference can match without it; skips the pattern
+                continue
             for m in _GLOSSARY_REF.finditer(raw):
                 frag = m.group("frag")
-                target = Path(os.path.normpath(path.parent / m.group("prefix") / "glossary.md"))
+                name = m.group("name")
+                named = name != imports.GLOSSARY_BASENAME  # a `<name>_glossary.md` link: behavior 2b
+                where = f"{m.group('prefix')}{name}#{frag} at {fkey}:{lineno}"
+                if named and "://" in m.group("prefix"):
+                    dbg(f"not a reference: {where} (a URL)")
+                    continue
+                if named and m.start() and not _LINK_LEAD.match(raw[m.start() - 1]):
+                    dbg(f"not a reference: {where} (the tail of a longer path or URL)")
+                    continue
+                # A `<name>_glossary.md` link's directories are percent-decoded, as a browser would.
+                prefix = unquote(m.group("prefix")) if named else m.group("prefix")
+                if named and not prefix.isprintable():  # control, format (bidi), line-separator characters
+                    dbg(f"not a reference: {where!r} (a non-printable character in the path)")
+                    continue
+                target = Path(os.path.normpath(path.parent / prefix / name))
                 target_real = target.resolve()
                 if filter_real is not None and target_real != filter_real:
                     dbg(f"skip reference to other glossary {target} at {fkey}:{lineno}")
                     continue
-                display = real_to_display.setdefault(target_real, str(target))
-                if display not in glossaries:
-                    glossaries[display] = _load_glossary(display, target, repo_root, dbg)
-                info = glossaries[display]
+                doc_root = root_of(path)
+                if named and (doc_root is None or not target_real.is_relative_to(doc_root)):
+                    # Not opened, listed, or tested for existence: the path leaves the repository.
+                    dbg(f"not a reference: {where} (outside the repository root, or no root)")
+                    continue
+                written = str(target)
+                if (path.parent, written) not in symlinks:
+                    symlinks[(path.parent, written)] = _symlink_on_the_way(path.parent, target)
+                symlink = symlinks[(path.parent, written)]
+                if (written, symlink) not in loaded:
+                    loaded[(written, symlink)] = _load_glossary(written, target, repo_root, symlink, dbg)
+                info = loaded[(written, symlink)]
+                if named and info.exists and not (info.is_glossary and info.governs is not None):
+                    dbg(f"not a reference: {where} ({written} is not a glossary that declares `governs`)")
+                    continue
+                if info.unreadable is not None:
+                    raise info.unreadable  # a `glossary.md` that cannot be read ends the run (exit 2)
+                # Paths that resolve to the same opened file are one glossary, listed under the first
+                # of them; a path that was not opened (missing, or refused) is listed as written.
+                # The status below is always this link's own.
+                display = real_to_display.setdefault(target_real, written) if info.opened else written
+                glossaries.setdefault(display, info)
+                hint: str | None = None
                 if not info.exists:
                     status = MISSING_GLOSSARY
                 elif not info.is_glossary:
                     status = NOT_A_GLOSSARY
                 elif info.scope is None:
                     status = INVALID_SCOPE
-                elif not scope.governs_path(info.scope, path):
+                elif not scope.governs_path(info.scope, path) and not governed_through_import(path, target_real):
                     status = OUT_OF_SCOPE
                 elif frag not in info.anchors:
                     status = UNRESOLVED_ANCHOR
+                    if frag in info.imported_terms:
+                        hint = f"defined in {info.imported_terms[frag]}"
                 else:
                     status = RESOLVED
-                references.setdefault((display, frag), {})[(fkey, lineno)] = status
+                references.setdefault((display, frag), {})[(fkey, lineno)] = (status, hint)
                 dbg(f"reference {display}#{frag} at {fkey}:{lineno}: {status}")
 
     terms: list[TermFinding] = []
     for (display, slug), refs in sorted(references.items()):
-        ordered = [Reference(f, ln, st) for (f, ln), st in sorted(refs.items())]
+        ordered = [Reference(f, ln, st, hint) for (f, ln), (st, hint) in sorted(refs.items())]
         terms.append(TermFinding(glossary=display, slug=slug, references=ordered))
 
     findings = Findings(
@@ -354,6 +567,7 @@ def findings_to_json(f: Findings) -> dict[str, Any]:
                 "governs": g.governs,
                 "scope": str(g.scope) if g.scope is not None else None,
                 "error": g.error,
+                "imports": g.imports,
             }
             for g in f.glossaries.values()
         },
@@ -366,7 +580,9 @@ def findings_to_json(f: Findings) -> dict[str, Any]:
                 "resolved": t.resolved,
                 "status": t.status,
                 "reference_count": len(t.references),
-                "references": [{"file": r.file, "line": r.line, "status": r.status} for r in t.references],
+                "references": [
+                    {"file": r.file, "line": r.line, "status": r.status, "hint": r.hint} for r in t.references
+                ],
             }
             for t in f.terms
         },
@@ -417,7 +633,10 @@ def render_text(
         elif g.error is not None:
             out.append(f"  {g.path} — {g.error}")
         else:
-            out.append(f"  {g.path} — governs {g.governs} ({len(g.anchors)} anchors)")
+            imported = ""
+            if g.imports:
+                imported = f"; imports {len(g.imports)} glossar{'y' if len(g.imports) == 1 else 'ies'}"
+            out.append(f"  {g.path} — governs {g.governs} ({len(g.anchors)} anchors{imported})")
     out.append("")
 
     groups: list[tuple[str, list[TermFinding]]] = []
@@ -437,7 +656,7 @@ def render_text(
             if terms_only:
                 continue
             for r in t.references:
-                rtag = "" if t.resolved else f"  [{r.status}]"
+                rtag = "" if t.resolved else f"  [{r.status}{'; ' + r.hint if r.hint else ''}]"
                 out.append(f"    {r.file}:{r.line}{rtag}")
                 if verbose_n is not None:
                     out.extend(_context_block(file_lines, r, verbose_n))

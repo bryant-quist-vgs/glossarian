@@ -19,10 +19,14 @@ Everything else (empty bodies, duplicate slugs, section order, stray paragraphs,
 place, atomically (temp file + rename in the same directory), only when at least one repair
 applies and not under `--dry-run`.
 
+Only GLOSSARY is ever edited. When it imports other glossaries the linter checks those too;
+their violations are reported as still failing under their own paths (with the command that
+would repair a fixable one) and keep the exit code at 1, but they are never repaired here.
+
 Exit codes: 0 = the glossary is valid after the run (whether or not anything changed) ·
 1 = violations remain · 2 = path missing / unreadable / unwritable / bad usage.
 
-Built against contract v1.
+Built against contract v2.
 Companion contract: contracts/glossary_fix_contract.md
 Tests:              tests/test_glossary_fix.py
 """
@@ -50,7 +54,7 @@ headings, mis-cased required section headings, missing placeholder sections, `se
 then re-check. Rewrites GLOSSARY_PATH in place unless --dry-run.
 
 Options:
-  --repo-root DIR  passed through to the check (bounds the `governs` scope)
+  --repo-root DIR  passed through to the check (bounds the `governs` scope and every import)
   --dry-run        print the repairs without writing
   --quiet          print nothing; rely on the exit code
   -h, --help       show this help and exit 0
@@ -115,13 +119,14 @@ def plan_and_apply(
     current = text
     for _ in range(MAX_PASSES):
         violations, warnings, _count = gfc.validate(current, glossary_path=glossary_path, repo_root=repo_root)
-        lines = current.splitlines()
+        lines = model.split_lines(current)
         changed = False
         m = model.parse(current)
 
         # Line-anchored repairs first, bottom-up, so every reported line number stays valid;
         # the structural and front-matter insertions (which shift lines) come after.
-        for v in sorted((v for v in violations if v.fix is not None), key=lambda v: -(v.line or 0)):
+        own = [v for v in violations if v.path is None]  # an imported glossary is never edited here
+        for v in sorted((v for v in own if v.fix is not None), key=lambda v: -(v.line or 0)):
             if v.code == "term-no-blank-before-heading" and v.line is not None:
                 lines.insert(v.line - 1, "")
                 changed = True
@@ -147,7 +152,7 @@ def plan_and_apply(
                     repairs.append(Repair(v.line, v.fix or ""))
 
         # Structural repairs (no stable line) last.
-        for v in violations:
+        for v in own:
             if v.code == "section-missing" and v.fix is not None:
                 name = v.msg.split("`## ", 1)[1].split("`", 1)[0]
                 stub = gfc.SECTION_STUBS.get(name)
@@ -228,7 +233,7 @@ def main(argv: list[str]) -> int:
         return 2
     path = Path(positional[0])
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", newline="")
     except (FileNotFoundError, IsADirectoryError, PermissionError, OSError, UnicodeDecodeError) as exc:
         _err(quiet, f"cannot read {path}: {exc}")
         return 2
@@ -254,8 +259,12 @@ def main(argv: list[str]) -> int:
         else:
             print(f"{len(repairs)} repair{'s' if len(repairs) != 1 else ''} applied")
         for v in remaining:
-            loc = f"{path}:{v.line}" if v.line is not None else f"{path}"
-            print(f"{loc}: still failing: {v.msg}")
+            where = v.path if v.path is not None else path
+            loc = f"{where}:{v.line}" if v.line is not None else f"{where}"
+            hint = ""
+            if v.path is not None and v.fix is not None:
+                hint = f" (fixable: run `{gfc.FIX_COMMAND} {v.path}`)"
+            print(f"{loc}: still failing: {v.msg}{hint}")
         if not remaining:
             print(f"OK: {path}")
     return 1 if remaining else 0

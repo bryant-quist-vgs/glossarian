@@ -11,7 +11,7 @@ This is the seam the package was extracted for: one parser, consumed by the stan
 linter today and by Sedric's runtime glossary tool tomorrow, so "structurally compliant"
 and "parseable into Sedric's index" can never diverge.
 
-Built against contract v2.
+Built against contract v4.
 Companion contract: contracts/model_contract.md
 Tests:              tests/test_model.py
 """
@@ -65,6 +65,8 @@ class TermBlock:
     field_block_present: bool = False  # a ```glossary block was found right under the heading
     field_block_line: int | None = None  # 1-based line of the opening ```glossary fence
     field_block_unterminated: bool = False  # the ```glossary fence ran to section end with no close
+    # v4 — the entry's extent: its last non-blank line (the heading line when nothing follows).
+    end_line: int = 0
 
 
 @dataclass
@@ -80,17 +82,28 @@ Block = TermBlock | StrayBlock
 
 
 @dataclass
+class FieldItem:
+    """One `key: value` line of a field block, with the line it was written on (v4)."""
+
+    line: int  # 1-based line in the source file
+    key: str
+    value: str
+
+
+@dataclass
 class SectionFields:
     """The typed ```glossary field block directly under a `##` section heading (v3).
 
-    Today only `## Governance` carries one (its `governs` scope declaration); the shape is
-    the same as a term entry's block so one parser serves both.
+    Today only `## Governance` carries one (its `governs` scope declaration and, v4, its
+    `imports`); the shape is the same as a term entry's block so one parser serves both.
     """
 
     present: bool = False  # a ```glossary block was found as the section's first non-blank content
     line: int | None = None  # 1-based line of the opening fence
     unterminated: bool = False  # the fence ran to the section end with no close
     fields: dict[str, str] = field(default_factory=dict)  # parsed key: value lines ({} when absent)
+    # v4 — every key: value line in order, repeated keys kept (`fields` holds the last of each).
+    items: list[FieldItem] = field(default_factory=list)
 
 
 @dataclass
@@ -135,6 +148,18 @@ class GlossaryModel:
 # --------------------------------------------------------------------------- #
 # Parsing                                                                      #
 # --------------------------------------------------------------------------- #
+
+
+def split_lines(text: str) -> list[str]:
+    r"""The lines of a document, split the way `sed`, `grep`, and GitHub count them: at `\n`
+    only, with one trailing `\r` dropped from each line (CRLF files). A form feed, U+2028, or
+    any other character `str.splitlines` treats as a break stays inside its line, so line `N`
+    here is line `N` of `sed -n 'Np'`. Every glossarian module splits with this function.
+    """
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # the newline that ends the last line starts no further line
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
 
 
 def _split_frontmatter(lines: list[str]) -> tuple[list[str], list[Line], str | None]:
@@ -202,27 +227,28 @@ def _opens_field_block(ln: Line) -> bool:
     return s.startswith("```" + _FIELD_FENCE_INFO) or s.startswith("~~~" + _FIELD_FENCE_INFO)
 
 
-def _parse_field_block(section: list[Line], start: int) -> tuple[dict[str, str], int, bool]:
+def _parse_field_block(section: list[Line], start: int) -> tuple[list[FieldItem], int, bool]:
     """Parse a ```glossary field block starting at `start` (its opening fence).
 
-    Returns (fields, index_after_block, unterminated). Lines are the narrow `key: value`
-    subset; a closing fence terminates the block. When the block runs to section end with
-    no closing fence, `unterminated` is True (the linter surfaces a specific diagnostic
-    rather than letting the whole section be silently swallowed as field lines).
+    Returns (items, index_after_block, unterminated). Lines are the narrow `key: value`
+    subset, one `FieldItem` each in order; a closing fence terminates the block. When the
+    block runs to section end with no closing fence, `unterminated` is True (the linter
+    surfaces a specific diagnostic rather than letting the whole section be silently
+    swallowed as field lines).
     """
-    fields: dict[str, str] = {}
+    items: list[FieldItem] = []
     k = start + 1
     n = len(section)
     while k < n and not _is_fence(section[k]):
         s = section[k].raw.strip()
         if s and not s.startswith("#") and ":" in s:
             key, _, val = s.partition(":")
-            fields[key.strip()] = val.strip()
+            items.append(FieldItem(section[k].no, key.strip(), val.strip()))
         k += 1
     unterminated = k >= n  # reached section end without a closing fence
     if k < n:  # consume the closing fence
         k += 1
-    return fields, k, unterminated
+    return items, k, unterminated
 
 
 def _parse_definition_blocks(section: list[Line]) -> list[Block]:
@@ -259,7 +285,8 @@ def _parse_definition_blocks(section: list[Line]) -> list[Block]:
         if k < n and not section[k].is_heading and _opens_field_block(section[k]):
             field_block_present = True
             field_block_line = section[k].no
-            fields, k, field_block_unterminated = _parse_field_block(section, k)
+            items, k, field_block_unterminated = _parse_field_block(section, k)
+            fields = {it.key: it.value for it in items}
 
         # Body: everything from here to the next heading (blank lines / tables / fences spanned).
         # A `**bold**` line that opens a new paragraph (preceded by a blank) is NOT body — it is
@@ -276,6 +303,10 @@ def _parse_definition_blocks(section: list[Line]) -> list[Block]:
                 body_count += 1
             m += 1
         followed_by_heading = m < n and section[m].is_heading
+        # The entry's last non-blank line (v4): the heading itself when nothing follows it.
+        last = m - 1
+        while last > i and section[last].blank:
+            last -= 1
         # The block is "unterminated" when the line just before the next heading is non-blank.
         without_blank = followed_by_heading and m - 1 >= i and not section[m - 1].blank
         blocks.append(
@@ -291,6 +322,7 @@ def _parse_definition_blocks(section: list[Line]) -> list[Block]:
                 field_block_present=field_block_present,
                 field_block_line=field_block_line,
                 field_block_unterminated=field_block_unterminated,
+                end_line=section[last].no,
             )
         )
         i = m
@@ -318,8 +350,9 @@ def _parse_section_fields(section: list[Line]) -> SectionFields:
     while k < len(section) and section[k].blank:
         k += 1
     if k < len(section) and not section[k].is_heading and _opens_field_block(section[k]):
-        fields, _end, unterminated = _parse_field_block(section, k)
-        return SectionFields(present=True, line=section[k].no, unterminated=unterminated, fields=fields)
+        items, _end, unterminated = _parse_field_block(section, k)
+        fields = {it.key: it.value for it in items}
+        return SectionFields(present=True, line=section[k].no, unterminated=unterminated, fields=fields, items=items)
     return SectionFields()
 
 
@@ -365,7 +398,7 @@ def _parse_reserved_target_rows(section: list[Line]) -> list[ReservedTargetRow]:
 
 def parse(text: str) -> GlossaryModel:
     """Parse glossary markdown text into its structural model."""
-    lines = text.splitlines()
+    lines = split_lines(text)
     fm_inner, body, fm_error = _split_frontmatter(lines)
     frontmatter = _parse_frontmatter_scalars(fm_inner) if fm_error is None else {}
 

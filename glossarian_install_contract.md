@@ -1,9 +1,10 @@
-Contract version: v1
+Contract version: v2
 
 # glossarian_install.sh — PATH-shim installer for the glossarian commands: Contract
 
-`glossarian_install.sh` is the operator-run installer that makes the four glossarian console
-scripts (`glossarian-check`, `glossarian-gather`, `glossarian-template`, `glossarian-fix`)
+`glossarian_install.sh` is the operator-run installer that makes the five glossarian console
+scripts (`glossarian-check`, `glossarian-gather`, `glossarian-template`, `glossarian-fix`,
+`glossarian-search`)
 runnable from any directory in any repository with nothing but `PATH`. It writes one
 small bash shim per command into a bin directory (`~/.local/bin` by default), each of which
 `exec`s `uv run --project "<ABS_REPO_ROOT>" --no-dev glossarian-<name> "$@"`, where
@@ -82,8 +83,8 @@ each with tests). No lint rule, output, or capability of either tool changed.
 
 ## Outputs
 
-- **Shim files** at `<prefix>/glossarian-<name>` for `check`, `gather`, `template`, and
-  `fix` (v1), mode exactly
+- **Shim files** at `<prefix>/glossarian-<name>` for `check`, `gather`, `template`, `fix`
+  (v1), and `search` (v2), mode exactly
   `0755`, exactly three lines:
 
   ```
@@ -240,11 +241,9 @@ undeclared behaviors as suspect.
 
 ## Manual verification
 
-The authoring session's sandbox denied every execution of the two shell files, including
-`bash -n` (the same denial sedric's `install_sedric_lite.sh` hit; see that README). The
-suite was therefore **not run in-session**, and this contract stays at v0 until the operator's
-run is green. Ratification is then a two-line edit: `Contract version: v0` → `v1` here, and
-`Built against contract v0` → `v1` in the script header.
+The suite runs with `make install-test`. A session whose sandbox denies executing the two
+shell files reports the suite as not run and leaves the version unratified until an
+operator's run is green.
 
 1. The hermetic suite (fake `uv`, temp prefixes, no network, writes nothing outside
    `$TMPDIR`):
@@ -281,11 +280,19 @@ run is green. Ratification is then a two-line edit: `Contract version: v0` → `
   maintenance session that adds a capability silently is producing drift.
 - The script's file header references the contract version it was built against.
 
-## Revision history
+## Change log
 
-- v0 — drafted ahead of the script from sedric's `install_sedric_lite.sh` contract v2
+- **v2** — 2026-12-07: a fifth shim, `glossarian-search`, for the console
+  script added with composable glossaries. The shim body, marker, modes, and every behavior
+  are unchanged; `NAMES` grew from four entries to five, so `--check` reports five
+  `PASS`/`FAIL` lines.
+  Review: 2026-12-07, fresh subagent, SAFE WITH CONDITIONS (the suite is run by a session
+  that can execute it). The reviewer's sandbox could not run the suite; it ran in the
+  authoring session: `16 tests, 0 failure(s)`. 2 LOW: Outputs omitted the `search` shim
+  (added); a paragraph still said the contract stays at v0 (rewritten).
+- **v1** — 2026-11-04: two more shims, `glossarian-template` and `glossarian-fix`, for the
+  console scripts added in glossarian contract round 2. The shim body, marker, modes, and
+  every behavior are unchanged; `NAMES` grew from two entries to four, so `--check` now
+  reports four `PASS`/`FAIL` lines.
+- **v0** — drafted ahead of the script from sedric's `install_sedric_lite.sh` contract v2
   conventions and the 2026-10-18 handoff.
-- v1 — two more shims, `glossarian-template` and `glossarian-fix`, for the console scripts
-  added in glossarian contract round 2 (2026-11-04). The shim body, marker, modes, and every
-  behavior are unchanged; `NAMES` grew from two entries to four, so `--check` now reports
-  four `PASS`/`FAIL` lines.

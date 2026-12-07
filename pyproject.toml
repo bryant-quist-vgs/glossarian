@@ -13,6 +13,7 @@ glossarian-check = "glossarian.cli:check"
 glossarian-gather = "glossarian.cli:gather"
 glossarian-template = "glossarian.cli:template"
 glossarian-fix = "glossarian.cli:fix"
+glossarian-search = "glossarian.cli:search"
 
 [build-system]
 requires = ["hatchling"]
