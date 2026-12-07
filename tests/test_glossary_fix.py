@@ -1,4 +1,9 @@
-"""test_glossary_fix — tests for glossarian.glossary_fix, contract v1.
+"""test_glossary_fix — tests for glossarian.glossary_fix, contract v2.
+
+v2 coverage (appended at the end of the file): when the glossary imports others, only the
+given file is repaired; an imported glossary is byte-identical afterwards, its violations
+are printed as still failing under its own path with the fix command when fixable, and the
+exit code stays 1 until they are resolved (behavior 6).
 
 Coverage:
   - Each repair: blank line before a `###`, mis-cased section, missing placeholder section
@@ -138,3 +143,98 @@ def test_usage_and_path_errors(tmp_path: Path, capsys) -> None:
     assert gfx.main([str(p), "--bogus"]) == 2
     assert gfx.main([str(p), "--repo-root"]) == 2
     assert p.read_text(encoding="utf-8") == BROKEN
+
+
+# --------------------------------------------------------------------------- #
+# v2 — one file per run when the glossary imports others (behavior 6)          #
+# --------------------------------------------------------------------------- #
+
+
+def _importing_pair(tmp_path: Path) -> tuple[Path, Path]:
+    """docs/glossary.md (fixable: no blank line before a heading) imports docs/shared/glossary.md
+    (fixable: the same issue, plus a non-fixable empty body)."""
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    docs = tmp_path / "repo" / "docs"
+    (docs / "shared").mkdir(parents=True)
+    head = "---\nid: glossary\nis_source_of_truth: true\n---\n\n# Glossary\n\n## Governance\n\n```glossary\n"
+    tail = (
+        "\n## Confusable Pairs\n\nNone yet.\n\n## Renames and deprecated terms\n\nNone yet.\n\n"
+        "## Reserved Targets\n\nNone.\n"
+    )
+    entry = docs / "glossary.md"
+    entry.write_text(
+        head
+        + "governs: ../\nimports: shared/glossary.md\n```\n\n## Definitions\n\n"
+        + "### alpha\nFirst.\n### beta\nSecond.\n"
+        + tail,
+        encoding="utf-8",
+    )
+    shared = docs / "shared" / "glossary.md"
+    shared.write_text(
+        head + "governs: .\n```\n\n## Definitions\n\n" + "### gamma\nThird.\n### delta\n" + tail, encoding="utf-8"
+    )
+    return entry, shared
+
+
+def test_imported_glossary_is_never_edited(tmp_path: Path, capsys) -> None:
+    # Load-bearing: glossarian-fix edits exactly the file it is given.
+    entry, shared = _importing_pair(tmp_path)
+    shared_before = shared.read_bytes()
+    rc = gfx.main([str(entry)])
+    out = capsys.readouterr().out
+    assert rc == 1  # the imported glossary still fails
+    assert shared.read_bytes() == shared_before
+    assert "### alpha\nFirst.\n\n### beta" in entry.read_text(encoding="utf-8")  # the entry was repaired
+    assert "1 repair applied" in out
+    assert f"{shared}:" in out and "still failing" in out
+    assert f"(fixable: run `glossarian-fix {shared}`)" in out  # the blank-line issue in the import
+    assert "empty definition body" in out  # the non-fixable one, no fix hint on its line
+    empty_line = next(ln for ln in out.splitlines() if "empty definition body" in ln)
+    assert "fixable" not in empty_line
+
+
+def test_fixing_the_import_then_the_entry_goes_green_except_the_unfixable(tmp_path: Path, capsys) -> None:
+    entry, shared = _importing_pair(tmp_path)
+    assert gfx.main([str(shared)]) == 1  # the empty body needs a human
+    shared.write_text(
+        shared.read_text(encoding="utf-8").replace("### delta\n", "### delta\nFourth.\n"), encoding="utf-8"
+    )
+    assert gfx.main([str(entry)]) == 0
+    capsys.readouterr()
+    assert gfx.main([str(entry)]) == 0
+    assert "nothing to repair" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# Line splitting agrees with the check (behavior: repairs land on the line     #
+# the check reported)                                                          #
+# --------------------------------------------------------------------------- #
+
+
+def test_repair_lands_on_the_reported_line_when_a_line_holds_unusual_break_characters(tmp_path: Path) -> None:
+    odd = "Body with a form feed\x0cand a separator\u2028inside."
+    text = BROKEN.replace("Rules.", odd)
+    p = repo_glossary(tmp_path, text)
+    assert gfx.main([str(p), "--quiet"]) == 0
+    fixed = p.read_text(encoding="utf-8", newline="")
+    assert odd + "\n" in fixed  # the line is kept byte for byte
+    assert "Body.\n\n### human holds" in fixed  # and the blank line went where the check said
+    assert gfc.main([str(p), "--quiet"]) == 0
+
+
+def test_crlf_file_is_repaired_and_written_with_lf(tmp_path: Path) -> None:
+    p = repo_glossary(tmp_path)
+    p.write_bytes(BROKEN.replace("\n", "\r\n").encode())
+    assert gfx.main([str(p), "--quiet"]) == 0
+    raw = p.read_bytes()
+    assert b"\r" not in raw and b"Body.\n\n### human holds" in raw
+    assert gfc.main([str(p), "--quiet"]) == 0
+
+
+def test_valid_crlf_file_is_left_untouched(tmp_path: Path) -> None:
+    p = repo_glossary(tmp_path)
+    gfx.main([str(p), "--quiet"])
+    crlf = p.read_bytes().replace(b"\n", b"\r\n")
+    p.write_bytes(crlf)
+    assert gfx.main([str(p), "--quiet"]) == 0
+    assert p.read_bytes() == crlf

@@ -1,4 +1,4 @@
-Contract version: v1
+Contract version: v2
 
 # glossary_fix — Trivial-issue repairer: Contract
 
@@ -14,7 +14,7 @@ and it edits exactly one file, in place, atomically, only when a repair applies.
 ## Inputs
 
 - **Argv positional `GLOSSARY_PATH`** — exactly one. **Trust:** operator-provided.
-- **`--repo-root DIR`** — passed to the check (bounds the `governs` scope).
+- **`--repo-root DIR`** — passed to the check (bounds the `governs` scope and every import).
 - **`--dry-run`** — plan and print; write nothing.
 - **`--quiet`**, **`-h` / `--help`** — as for the other tools.
 - **The glossary text** — UTF-8. **Trust:** repository content; parsed, never executed.
@@ -53,13 +53,32 @@ and it edits exactly one file, in place, atomically, only when a repair applies.
    file is byte-identical.
 5. **Leaves the rest.** Non-fixable violations are reported as `still failing` and the file
    content around them is untouched.
+6. **One file per run (v2).** When GLOSSARY_PATH imports other glossaries, the check covers
+   them, but only the violations of GLOSSARY_PATH itself (`Violation.path is None`) and its
+   own warnings are ever repaired. A violation in an imported glossary is printed as
+   `IMPORTED_PATH:LINE: still failing: …`, followed by ``(fixable: run `glossarian-fix
+   IMPORTED_PATH`)`` when the linter marked it fixable, and keeps the exit code at `1`.
+   `Load-bearing: "glossarian-fix edits exactly the file it is given" holds for composed
+   glossaries; a shared glossary is never rewritten as a side effect of fixing its importer.`
+7. **Line endings (v2).** The file is read without newline translation and split with
+   `glossarian.model.split_lines`, the lines the check numbers. A file that needs no repair
+   is not written. A repaired file is written with `\n` line endings whatever it had; every
+   other character of every untouched line is kept.
 
 ## Declared capability surface
 
-- **Filesystem:** read GLOSSARY_PATH; write one temp file in its directory and rename it over
-  GLOSSARY_PATH (not under `--dry-run`); the `.git` search of `glossarian.scope` via the
-  check.
-- **Network / subprocess / environment / secrets:** None.
+- **Filesystem reads:** GLOSSARY_PATH; through the check, every glossary it imports (files
+  named `glossary.md` or `<name>_glossary.md` inside the repository root, read by
+  `glossarian.imports`) and the
+  `.git` search of `glossarian.scope`.
+- **Filesystem writes:** one temp file in GLOSSARY_PATH's directory, renamed over
+  GLOSSARY_PATH (not under `--dry-run`, not when nothing is repairable). No other file is
+  written; an imported glossary is never written.
+- **Network access:** No network access.
+- **Subprocess invocation:** No subprocess invocation.
+- **Environment variables read:** No environment variables read.
+- **Secrets handled:** No secrets handled.
+- **Privilege escalation:** No privilege escalation.
 
 ## Anti-patterns this script must not do
 
@@ -68,6 +87,29 @@ and it edits exactly one file, in place, atomically, only when a repair applies.
 - Do **not** touch any file other than GLOSSARY_PATH.
 - Do **not** write when `--dry-run` or when no repair applies.
 
-## Revision history
+## Revision rules
 
-- v1 — created 2026-11-04.
+- Adding a repair means a `fix` description on the linter rule and an apply branch here, in
+  one change, with a version bump.
+- Adding a capability to the declared surface requires operator review.
+- A version is ratified only after review; one change is one bump.
+
+## Change log
+
+- **v2** — 2026-12-07: composable glossaries. The linter now checks every
+  glossary the given one imports. Repairs are still applied to GLOSSARY_PATH alone
+  (behavior 6); a violation in an imported glossary is printed as `still failing` under that
+  glossary's path, with the `glossarian-fix` command when it is fixable, and counts toward
+  exit `1`. Reads extend to the imported glossaries through the check. The file is split into
+  lines with `glossarian.model.split_lines` (at `\n` only), the same lines the check numbers,
+  so a form feed or U+2028 inside a line is kept in place and no repair lands a line off.
+  The file is read without newline translation. A file that needs no repair is not written;
+  a repaired file is written with `\n` line endings whatever it had (a CRLF file becomes
+  LF), as under v1, where it was not stated.
+  Imported glossaries may be named `<name>_glossary.md` (the rule is `glossarian.imports`'s;
+  the script is unchanged).
+  Review: 2026-12-07, fresh subagents, three rounds, SAFE TO RUN. 3 LOW: `--repo-root` was
+  described as bounding `governs` only (reworded); the CRLF-to-LF rewrite of a repaired file
+  was undeclared (behavior 7); reverting the line splitter passed the suite (test added).
+  Round 3: a valid CRLF file is left byte-identical and a repaired one passes the check.
+- **v1** — 2026-11-04: created.

@@ -1,4 +1,9 @@
-"""test_model — tests for glossarian.model, built against contract v2.
+"""test_model — tests for glossarian.model, built against contract v4.
+
+v4 coverage (appended at the end of the file): `SectionFields.items` keeps every key: value
+line of the Governance block with its line number, repeated keys included, while `fields`
+keeps the last; `TermBlock.end_line` is the entry's last non-blank line (trailing blanks
+excluded, the heading line when nothing follows, a body-ending bold paragraph not included).
 
 The structural model is parse-only: it records what the document IS (front matter,
 headings, Definitions blocks) without judging validity. These tests pin the structure
@@ -339,3 +344,102 @@ def test_reserved_target_rows_parsed() -> None:
 def test_reserved_target_rows_skip_fenced_tables() -> None:
     text = V3.replace("| `plain_text` | x | | |", "\n```\n| fenced | | | |\n```")
     assert [r.slug for r in model.parse(text).reserved_target_rows] == ["lacey", "auditable-script"]
+
+
+# --------------------------------------------------------------------------- #
+# v4 — field items (repeated keys, line numbers) and entry extents             #
+# --------------------------------------------------------------------------- #
+
+V4_DOC = """\
+---
+id: glossary
+---
+
+# Glossary
+
+## Governance
+
+```glossary
+governs: ../
+imports: a/glossary.md
+imports: b/glossary.md, c/glossary.md
+```
+
+Prose.
+
+## Definitions
+
+### one
+```glossary
+aliases: uno
+```
+First line.
+
+Second paragraph.
+
+
+### two
+Only line.
+### three
+Body of three.
+
+**Bold stray** paragraph.
+
+### four
+"""
+
+
+def test_governance_items_keep_repeated_keys_with_lines() -> None:
+    # Load-bearing: glossarian.imports reads the repeated imports: lines from items.
+    m = model.parse(V4_DOC)
+    lines = V4_DOC.splitlines()
+    assert [(it.key, it.value) for it in m.governance.items] == [
+        ("governs", "../"),
+        ("imports", "a/glossary.md"),
+        ("imports", "b/glossary.md, c/glossary.md"),
+    ]
+    assert [lines[it.line - 1] for it in m.governance.items] == [
+        "governs: ../",
+        "imports: a/glossary.md",
+        "imports: b/glossary.md, c/glossary.md",
+    ]
+    assert m.governance.fields == {"governs": "../", "imports": "b/glossary.md, c/glossary.md"}  # last wins
+
+
+def test_governance_without_block_has_no_items() -> None:
+    m = model.parse("---\nid: glossary\n---\n# Glossary\n\n## Governance\n\nProse only.\n")
+    assert m.governance.items == [] and m.governance.present is False
+
+
+def test_term_end_line_is_the_last_non_blank_line_of_the_entry() -> None:
+    # Load-bearing: glossary_search prints an entry from heading_line..end_line.
+    m = model.parse(V4_DOC)
+    lines = V4_DOC.splitlines()
+    by_term = {b.term: b for b in m.definition_blocks if isinstance(b, model.TermBlock)}
+    one, two, three, four = (by_term[t] for t in ("one", "two", "three", "four"))
+    assert lines[one.end_line - 1] == "Second paragraph."  # trailing blank lines excluded
+    assert lines[two.end_line - 1] == "Only line."  # abuts the next heading
+    assert lines[three.end_line - 1] == "Body of three."  # the bold paragraph ends the body: not part of it
+    assert four.end_line == four.heading_line  # nothing follows the heading
+
+
+def test_split_lines_counts_lines_as_sed_does() -> None:
+    # Load-bearing: every reported line number is the line `sed -n 'Np'` prints.
+    assert model.split_lines("") == []
+    assert model.split_lines("a") == ["a"]
+    assert model.split_lines("a\n") == ["a"]
+    assert model.split_lines("a\n\n") == ["a", ""]
+    assert model.split_lines("a\r\nb\r\n") == ["a", "b"]
+    odd = "a\x0cb\x0bc\x1cd\x85e\u2028f\u2029g\rh"
+    assert model.split_lines(odd + "\nnext\n") == [odd, "next"]
+
+
+def test_unusual_break_characters_do_not_shift_line_numbers() -> None:
+    doc = V4_DOC.replace("Body of three.", "Body\x0cof\u2028three.")
+    assert doc != V4_DOC
+    plain, odd = model.parse(V4_DOC), model.parse(doc)
+
+    def extents(m: model.GlossaryModel) -> list[tuple[int, int]]:
+        return [(b.heading_line, b.end_line) for b in m.definition_blocks if isinstance(b, TermBlock)]
+
+    assert extents(odd) == extents(plain) and len(extents(odd)) == 4

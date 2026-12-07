@@ -1,77 +1,55 @@
-Contract version: v6
+Contract version: v7
 
 # glossary_format_check — Glossary structure validator: Contract
 
-> **v6 — governed scope, open reserved targets, fix hints (2026-11-04).** (1) **Rule 4b
-> (new):** `## Governance` must open with a ```` ```glossary ```` field block declaring
-> `governs: <path>`, the directory this glossary governs relative to its own; the value is
-> syntax-checked always and, when the file's path is known, resolved by `glossarian.scope`
-> (exists, does not escape the repository root, contains the glossary). (2) **Rule 4:**
-> `## Reserved Targets` is the **fifth** required section. (3) **Rule 5c:** the closed
-> `reserved-for ∈ {lacey, auditable-script}` list is gone; `reserved-for-target` joins the
-> allowed keys. (4) **Rule 5d (new):** a `reserved-for` value (comma-separated slugs) must
-> name a term whose block declares `reserved-for-target: true`; every such target must have a
-> row under `## Reserved Targets` and every row must name a target. (5) **Rule 7:** every
-> violation carries a stable `code`; the ones `glossarian-fix` can repair carry a `fix`
-> description, and the report prints the hint and command. New input `--repo-root`.
-
-Validate that a glossary (default `docs/glossary.md`) conforms to the canonical structure
-the rest of the system relies on: YAML front matter, a single top-level `# Glossary`
-heading, the four required second-level sections, and a machine-parseable definition-entry
-shape under `## Definitions`. It drives the glossary-anchor repair (the live glossary does
-not yet meet the standard) and ships as a **durable guard** so the file stays parseable by
-the same `glossarian.model` Sedric's glossary tool consumes. The script reports violations
-and sets an exit code; it never edits the glossary.
-
-> **v4 — the enriched single-file entry grammar.** The glossary-structure decision selected
-> a single hand-authored markdown file where each term entry is a **clean, term-only `###`
-> heading** + an **optional typed ```` ```glossary ```` field block** + a **free markdown
-> body** (multi-paragraph, tables, diagrams). Three rule changes follow: (1) **rule 5 relaxes**
-> — a body now runs to the next heading and may contain blank lines, tables, and fenced code,
-> so the v2/v3 "single contiguous body + terminating blank line" requirement is dropped (the
-> non-empty-body and blank-line-before-the-next-heading checks remain); (2) **rule 5b (new):
-> the term heading must be the canonical term only** — it must not contain `(`, `)`, `*`, `/`,
-> `:`, or `→`, the decorations that polluted the heading's `github_slug` and broke inbound
-> `glossary.md#slug` links (qualifiers/aliases move into the field block or the body);
-> (3) **rule 5c (new): the field block is validated** — its keys must be drawn from
-> `{aliases, short, confusable, reserved-for, see}`, `reserved-for` ∈ `{lacey,
-> auditable-script}`, and a `see` value must resolve to another term's slug. The slug still
-> comes from the shared `github_slug` (via the model), so F1/F2 stay closed. The full semantic
-> alias/reserved/deprecated index and the Confusable-table⇄field cross-check are layered later
-> (`contracts.15`) and are **not** part of this version.
->
-> **v3 history (retained):** relocated into the `glossarian` package; parsing delegated to
-> `glossarian.model`; the module is pure **policy**.
->
-> **v2 history (retained):** F1+F2 corrected and extracted the slug to a shared library;
-> F3 added duplicate-required-section detection. The required-vs-allowed section policy
-> (four required, extras permitted) and the term-heading level (`###`) remain.
+Validate that a glossary (default `docs/glossary.md`) and every glossary it imports conform
+to the canonical structure the rest of the system relies on: YAML front matter, a single
+top-level `# Glossary` heading, the five required second-level sections, a Governance field
+block declaring the governed scope and any imports, and a machine-parseable
+definition-entry shape under `## Definitions`. It ships as a **durable guard** so every
+file stays parseable by the same `glossarian.model` the other tools consume. The script
+reports violations and sets an exit code; it never edits a glossary.
 
 ## Inputs
 
 - **Argv positional `glossary_path`** — zero or one path; defaults to `docs/glossary.md`.
   **Trust:** operator-provided. A missing/unreadable path is exit 2.
-- **`--repo-root DIR`** (v6) — the repository root the `governs` scope may not escape;
-  default is the nearest ancestor of the glossary containing `.git`. Missing argument or an
-  unknown option is a usage error (exit 2).
+- **`--repo-root DIR`** (v6) — the repository root the `governs` scope may not escape and
+  (v7) no import may leave; default is the nearest ancestor of each glossary containing
+  `.git`. Missing argument or an unknown option is a usage error (exit 2).
 - **`--quiet`** — suppress the per-violation stdout report; rely on the exit code.
 - **`-h` / `--help`** — print the usage text to stdout and exit 0 before any path is read
   (v5). Takes precedence over every other argument.
 - **The glossary file** — UTF-8 markdown with optional `---` front matter. **Trust:**
   repository content, trusted-at-rest; read and parsed, never executed.
+- **The imported glossary files** (v7) — every file the glossary's `imports` reach, loaded
+  by `glossarian.imports`. **Trust:** repository content; read and parsed, never executed.
 
 (No stdin. No environment inputs.)
 
 ## Outputs
 
 - **stdout** — deterministic, human-readable. On success: one `OK:` line naming the file
-  and the definition-entry count. On failure: one line per violation with the offending
-  1-based line where determinable. Suppressed under `--quiet`.
-- **Exit codes:** `0` valid · `1` read OK but one or more rule violations · `2` path
-  missing/unreadable.
-  `Load-bearing: callers (tests, the checklist's final-validation step) gate on the exit
-  code, not the prose. Exit 0 == "the glossary meets the standard the glossary tool depends
-  on."`
+  and the definition-entry count, followed (v7) by ` (+ N in K imported glossar(y|ies))`
+  when the glossary imports others. On failure: one line per violation, `PATH:LINE: message`
+  with the offending 1-based line where determinable; `PATH` is the file the violation is
+  in, so a violation in an imported glossary names that glossary (v7). Suppressed under
+  `--quiet`.
+- **Exit codes:** `0` valid · `1` read OK but one or more rule violations, in the glossary
+  or in any glossary it imports · `2` path missing/unreadable.
+  `Load-bearing: callers (tests, CI, a consumer's docs-lint target) gate on the exit code,
+  not the prose. Exit 0 == "the entry glossary and everything it imports meet the standard
+  the other tools depend on."`
+- **Python API.** `validate(text, *, glossary_path=None, repo_root=None) -> (violations,
+  warnings, entry_count)`: without `glossary_path` it checks the text alone (imports are
+  syntax-checked, never followed); with it, the violations cover the import graph, each
+  violation in an imported glossary carrying that glossary's `path` (`Violation.path` is
+  `None` for the validated file), and `warnings` / `entry_count` describe the validated file
+  only. `validate_tree(text, *, glossary_path, repo_root=None) -> list[FileReport]` (v7)
+  returns one `FileReport(path, violations, warnings, entry_count, imported)` per glossary in
+  the graph, the validated file first.
+  `Load-bearing: glossary_fix applies repairs from the first FileReport only and reports
+  the rest as still failing.`
 - **No file output.** Never writes, creates, or edits any file.
 
 ## Behaviors
@@ -99,7 +77,7 @@ not listed is undeclared drift.
    > live heading to match, or this contract is amended. Surfaced, not silently resolved.
 4b. **Governance declares a safe scope (v6).** When `## Governance` exists, its leading
    field block (model v3 `governance`) must be present (`governance-block-missing`),
-   terminated (`governance-unterminated`), use only the key `governs`
+   terminated (`governance-unterminated`), use only the keys `governs` and (v7) `imports`
    (`governance-key-unknown`), and declare `governs` (`governs-missing`). The value is checked
    with `scope.check_governs_syntax` always (`governs-invalid`: empty, absolute, `~`, URL,
    backslash) and, when `validate(..., glossary_path=…)` is given a path (as `main` always
@@ -108,6 +86,19 @@ not listed is undeclared drift.
    glossary's directory is `governs-invalid` with the `ScopeError` reason.
    `Load-bearing: "no glossary extends its governance above a repository root" is enforced
    here and in gather_reference_terms through the same scope module.`
+4c. **Imports (v7).** `imports` is optional. Each declared import (`glossarian.imports`,
+   one per path, repeated `imports:` lines and comma lists both accepted) is reported at the
+   line it is written on with the code the import graph gives it: `import-invalid` (empty,
+   absolute, `~`, URL, backslash, or a basename that is neither `glossary.md` nor
+   `<name>_glossary.md`),
+   `import-outside-repo` (outside the repository root, or no root), `import-missing`,
+   `import-unreadable`, `import-not-a-glossary` (no `id: glossary`), `import-cycle` (the
+   import closes a cycle; the message gives the chain). Without a `glossary_path` only
+   `import-invalid` can be decided. With one, **every glossary in the import graph is
+   validated by rules 2 to 6**, each against its own location, and its violations are
+   reported under its own path.
+   `Load-bearing: glossarian-check on the entry glossary is the one command that answers
+   "is the whole composed glossary valid", and a circular import fails it.`
 5. **Definition-entry shape under `## Definitions`** (from the model's `definition_blocks`):
    each entry is a `###` term heading, an **optional** ```` ```glossary ```` field block, and
    a **free markdown body** that may span multiple paragraphs and contain blank lines, tables,
@@ -159,6 +150,10 @@ not listed is undeclared drift.
    > not separately rejected (it resolves, since the set includes self) — harmless but
    > pointless; `see` is meant for co-defined siblings sharing one body (the
    > `worker`/`assessor` → `managed_by` case).
+   - (v7) `see` and `reserved-for` resolve against the terms of the glossary **and of every
+     glossary it imports, directly or transitively**. Resolution follows the direction of
+     the import: an imported glossary cannot name a term of the glossary that imports it, an import cycle included (the import that closes a cycle is reported and not followed).
+     The fix hints use the same set.
    The block's contents are otherwise free text the linter does not police (the semantic
    index is `contracts.15`).
 5d. **Reserved targets (v6).** A *reserved target* is a `###` term whose field block declares
@@ -173,9 +168,22 @@ not listed is undeclared drift.
 6. **No duplicate term-heading slugs.** Each `TermBlock` carries `github_slug(term)`; a slug
    on more than one heading is flagged (GitHub would append `-1`/`-2`, breaking inbound
    anchors). The slug lives in ONE shared module (F1+F2) — no second copy to drift.
+6b. **One definition per term across the import graph (v7).** Walking the graph in its node
+   order (the validated glossary first, then its imports depth-first in declaration order),
+   a term slug already defined by an earlier glossary is `import-duplicate-term`, reported
+   at the later heading in the later file and naming the first definition's `path:line`.
+   Only `###` term slugs under `## Definitions` are compared; the section headings every
+   glossary shares are not.
+   `Load-bearing: a composed glossary keeps the property the single file had, one entry per
+   term, so glossary_search returns one definition for a name and see / reserved-for
+   resolve unambiguously.`
 7. **Report and set exit code.** Collect ALL violations (not fail-fast), print in document
    order unless `--quiet`, print `OK:` when none, exit `1` if any else `0`; a read/decode
-   failure short-circuits to exit `2`. (v6) Every `Violation` carries a stable `code`
+   failure of the entry glossary short-circuits to exit `2`. (v7) With imports, the report
+   lists the validated glossary first and then each imported glossary in graph order, every
+   line prefixed with the path of the file it is about; the `fixable:` hint and the closing
+   `N issue(s) can be repaired automatically` line are printed per file and name that file,
+   because `glossarian-fix` repairs one file per run. (v6) Every `Violation` carries a stable `code`
    (`frontmatter-id`, `h1-text`, `section-missing`, `section-case`, `governs-invalid`,
    `term-no-blank-before-heading`, `field-see-unresolved`, …) and, when `glossarian-fix` can
    repair it, a `fix` description; the report prints `  fixable: \`glossarian-fix PATH\` would
@@ -191,14 +199,23 @@ not listed is undeclared drift.
 
 ## Declared capability surface
 
-- **Filesystem reads:** the single `glossary_path` (default `docs/glossary.md`), plus (v6)
-  the `is_dir`/`resolve`/`.git`-existence probes of `glossarian.scope` on the glossary's
-  ancestors and the `governs` directory. No file contents other than the glossary.
-- **Filesystem writes / network / subprocess / environment / secrets / privilege:** None.
+- **Filesystem reads:** `glossary_path` (default `docs/glossary.md`); (v7) every glossary
+  its `imports` reach, read by `glossarian.imports` (files named `glossary.md` or
+  `<name>_glossary.md` inside the repository root only); plus (v6) the `is_dir`/`resolve`/`.git`-existence probes of
+  `glossarian.scope` on each glossary's ancestors and `governs` directory. No file contents
+  other than those glossaries.
+- **Filesystem writes:** No filesystem writes.
+- **Network access:** No network access.
+- **Subprocess invocation:** No subprocess invocation.
+- **Environment variables read:** No environment variables read.
+- **Secrets handled:** No secrets handled.
+- **Privilege escalation:** No privilege escalation.
 
-A reviewer should find a single `path.read_text(...)` and nothing else with side effects.
-The non-stdlib imports are `glossarian.model` and (transitively) `glossarian.github_slug`,
-both pure no-I/O modules.
+A reviewer should find one `path.read_text(...)` in this module, the reads inside
+`glossarian.imports.load`, and nothing else with side effects. Every read is without newline
+translation (`newline=""`), so a reported line number is the line `sed -n 'Np'` prints. The non-stdlib imports are
+`glossarian.model`, `glossarian.scope`, `glossarian.imports`, and (transitively)
+`glossarian.github_slug`.
 
 ## Assumptions for operation
 
@@ -226,8 +243,22 @@ both pure no-I/O modules.
 - Parsing changes live in `glossarian.model`'s contract and ripple here.
 - Adding any capability to the declared surface requires operator review.
 
-## Revision history
+## Change log
 
+- **v7** — 2026-12-07: composable glossaries. The Governance field block may
+  declare `imports` (rule 4b); every import is checked and every imported glossary is
+  validated in the same run (rule 4c); `see` and `reserved-for` resolve in the glossary and
+  the glossaries it imports (rule 5c); a term slug is defined once across the import graph
+  (rule 6b); the report names the file each violation is in (rule 7). New `validate_tree()`
+  and `FileReport`; `Violation` gains `path`. A glossary that declares no `imports` is
+  checked exactly as under v6, with the same output.
+  An import may name `glossary.md` or `<name>_glossary.md` (the rule is
+  `glossarian.imports`'s; this contract's text follows it, the script is unchanged).
+  Review: 2026-12-07, fresh subagents, three rounds, SAFE TO RUN; output on 267 import-free
+  glossaries was byte-identical to v6. 2 LOW: inside an import cycle `see` could resolve
+  into the importing glossary (fixed in `imports.closure`, rule 5c reworded); rule 6b on a
+  diamond and a cycle through in-memory entry text were untested (tests added). Later
+  rounds: reads pass `newline=""` so line numbers agree with `sed`; no further flags.
 - v6 — governed scope (rule 4b, `--repo-root`), fifth required section, open reserved
   targets (rules 5c/5d), violation codes and fix hints (rule 7), 2026-11-04. The
   `validate()` signature gains keyword-only `glossary_path` / `repo_root`; the three-tuple
@@ -235,3 +266,44 @@ both pure no-I/O modules.
 - v5 — standalone-repo graduation: `-h`/`--help` prints usage and exits 0 (input + behavior
   8), so the PATH-shim installer's `--check` has a read-nothing invocation to run. No rule,
   output, or capability change. Test-run paths now relative to the repo root.
+
+### Earlier version notes
+
+These notes stood at the top of the contract through v6.
+
+> **v6 — governed scope, open reserved targets, fix hints (2026-11-04).** (1) **Rule 4b
+> (new):** `## Governance` must open with a ```` ```glossary ```` field block declaring
+> `governs: <path>`, the directory this glossary governs relative to its own; the value is
+> syntax-checked always and, when the file's path is known, resolved by `glossarian.scope`
+> (exists, does not escape the repository root, contains the glossary). (2) **Rule 4:**
+> `## Reserved Targets` is the **fifth** required section. (3) **Rule 5c:** the closed
+> `reserved-for ∈ {lacey, auditable-script}` list is gone; `reserved-for-target` joins the
+> allowed keys. (4) **Rule 5d (new):** a `reserved-for` value (comma-separated slugs) must
+> name a term whose block declares `reserved-for-target: true`; every such target must have a
+> row under `## Reserved Targets` and every row must name a target. (5) **Rule 7:** every
+> violation carries a stable `code`; the ones `glossarian-fix` can repair carry a `fix`
+> description, and the report prints the hint and command. New input `--repo-root`.
+>
+> **v4 — the enriched single-file entry grammar.** The glossary-structure decision selected
+> a single hand-authored markdown file where each term entry is a **clean, term-only `###`
+> heading** + an **optional typed ```` ```glossary ```` field block** + a **free markdown
+> body** (multi-paragraph, tables, diagrams). Three rule changes follow: (1) **rule 5 relaxes**
+> — a body now runs to the next heading and may contain blank lines, tables, and fenced code,
+> so the v2/v3 "single contiguous body + terminating blank line" requirement is dropped (the
+> non-empty-body and blank-line-before-the-next-heading checks remain); (2) **rule 5b (new):
+> the term heading must be the canonical term only** — it must not contain `(`, `)`, `*`, `/`,
+> `:`, or `→`, the decorations that polluted the heading's `github_slug` and broke inbound
+> `glossary.md#slug` links (qualifiers/aliases move into the field block or the body);
+> (3) **rule 5c (new): the field block is validated** — its keys must be drawn from
+> `{aliases, short, confusable, reserved-for, see}`, `reserved-for` ∈ `{lacey,
+> auditable-script}`, and a `see` value must resolve to another term's slug. The slug still
+> comes from the shared `github_slug` (via the model), so F1/F2 stay closed. The full semantic
+> alias/reserved/deprecated index and the Confusable-table⇄field cross-check are layered later
+> (`contracts.15`) and are **not** part of this version.
+>
+> **v3 history (retained):** relocated into the `glossarian` package; parsing delegated to
+> `glossarian.model`; the module is pure **policy**.
+>
+> **v2 history (retained):** F1+F2 corrected and extracted the slug to a shared library;
+> F3 added duplicate-required-section detection. The required-vs-allowed section policy
+> (four required, extras permitted) and the term-heading level (`###`) remain.

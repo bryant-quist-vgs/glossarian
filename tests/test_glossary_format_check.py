@@ -1,4 +1,17 @@
-"""test_glossary_format_check — tests for glossarian.glossary_format_check, contract v6.
+"""test_glossary_format_check — tests for glossarian.glossary_format_check, contract v7.
+
+v7 coverage (appended at the end of the file):
+  - Rule 4b: `imports` is an allowed Governance key.
+  - Rule 4c: the pure-text API checks import syntax and follows nothing; on disk a valid
+    import is clean and the OK line counts imported entries; a missing file, a non-glossary,
+    a path outside the repository, a cycle, and a self-import are each reported at the line
+    that declares them; every imported glossary is validated against its own location and
+    its violations carry its path (`Violation.path`, `validate_tree` reports).
+  - Rule 5c: `see` and `reserved-for` resolve into imported glossaries, never from an
+    imported glossary back to its importer.
+  - Rule 6b: a term slug defined twice across the import graph is `import-duplicate-term`
+    in the later file, while each imported glossary stays valid on its own.
+  - Rule 7: fix hints and the summary line name the imported file; nothing is written.
 
 v6 coverage (appended at the end of the file):
   - Rule 4 (v6): `## Reserved Targets` is the fifth required section.
@@ -679,3 +692,327 @@ def test_non_fixable_violation_has_no_hint(tmp_path: Path, capsys) -> None:
     gfc.main([str(p)])
     out = capsys.readouterr().out
     assert "  fixable:" not in out and "can be repaired automatically" not in out
+
+
+# --------------------------------------------------------------------------- #
+# v7 — imports (rules 4b, 4c, 5c, 6b, 7)                                       #
+# --------------------------------------------------------------------------- #
+
+
+def composed(definitions: str, *import_lines: str, governs: str = ".", source_of_truth: bool = True) -> str:
+    """A compliant glossary with the given Definitions body and `imports:` lines."""
+    lines = "".join(f"{ln}\n" for ln in import_lines)
+    sot = "is_source_of_truth: true\n" if source_of_truth else ""
+    return (
+        f"---\nid: glossary\n{sot}---\n\n# Glossary\n\n## Governance\n\n"
+        f"```glossary\ngoverns: {governs}\n{lines}```\n\n## Definitions\n\n{definitions}\n"
+        "## Confusable Pairs\n\nNone yet.\n\n## Renames and deprecated terms\n\nNone yet.\n\n"
+        "## Reserved Targets\n\nNone.\n"
+    )
+
+
+def composed_repo(tmp_path: Path, files: dict[str, str]) -> Path:
+    """A fake repository holding `files`; returns its root."""
+    root = tmp_path / "repo"
+    (root / ".git").mkdir(parents=True)
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return root
+
+
+ALPHA = "### alpha\nThe first term.\n"
+BETA = "### beta\nThe second term.\n"
+
+
+def test_imports_key_is_allowed_in_governance_block() -> None:
+    assert codes(composed(ALPHA, "imports: shared/glossary.md")) == []
+
+
+def test_text_only_api_checks_import_syntax_but_follows_nothing() -> None:
+    text = composed(ALPHA, "imports: shared/glossary.md", "imports: ../notes.md, /abs/glossary.md")
+    violations, _w, _c = gfc.validate(text)
+    assert [v.code for v in violations] == ["import-invalid", "import-invalid"]
+    bad_line = text.splitlines().index("imports: ../notes.md, /abs/glossary.md") + 1
+    assert {v.line for v in violations} == {bad_line}
+
+
+def test_valid_import_is_clean_and_ok_line_counts_imported_entries(tmp_path: Path, capsys) -> None:
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: shared/glossary.md", governs="../"),
+            "docs/shared/glossary.md": composed(BETA + "\n### gamma\nThe third term.\n"),
+        },
+    )
+    p = root / "docs/glossary.md"
+    assert gfc.main([str(p)]) == 0
+    assert capsys.readouterr().out == f"OK: {p} — 1 definition entry (+ 2 in 1 imported glossary)\n"
+
+
+def test_violation_in_imported_glossary_is_reported_under_its_path(tmp_path: Path, capsys) -> None:
+    # Load-bearing: glossarian-check on the entry answers "is the whole composed glossary valid".
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: shared/glossary.md", governs="../"),
+            "docs/shared/glossary.md": composed("### beta\n"),  # empty body
+        },
+    )
+    p = root / "docs/glossary.md"
+    shared = root / "docs/shared/glossary.md"
+    assert gfc.main([str(p)]) == 1
+    out = capsys.readouterr().out
+    assert f"{shared}:" in out and "empty definition body" in out
+    assert "OK:" not in out
+    violations, _w, count = gfc.validate(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert count == 1
+    assert [(v.code, v.path) for v in violations] == [("term-empty-body", shared)]
+    reports = gfc.validate_tree(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert [(r.path, r.imported, len(r.violations)) for r in reports] == [(p, False, 0), (shared, True, 1)]
+
+
+def test_broken_imports_are_reported_at_their_line(tmp_path: Path) -> None:
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(
+                ALPHA,
+                "imports: gone/glossary.md",
+                "imports: page/glossary.md",
+                "imports: ../../outside/glossary.md",
+                governs="../",
+            ),
+            "docs/page/glossary.md": "# Not a glossary\n",
+        },
+    )
+    p = root / "docs/glossary.md"
+    text = p.read_text(encoding="utf-8")
+    violations, _w, _c = gfc.validate(text, glossary_path=p)
+    first = text.splitlines().index("imports: gone/glossary.md") + 1
+    assert [(v.code, v.line) for v in violations] == [
+        ("import-missing", first),
+        ("import-not-a-glossary", first + 1),
+        ("import-outside-repo", first + 2),
+    ]
+
+
+def test_circular_import_fails_the_check(tmp_path: Path, capsys) -> None:
+    # Load-bearing: a circular import fails glossarian-check.
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: a/glossary.md", governs="../"),
+            "docs/a/glossary.md": composed(BETA, "imports: ../b/glossary.md"),
+            "docs/b/glossary.md": composed("### gamma\nThird.\n", "imports: ../a/glossary.md"),
+        },
+    )
+    p = root / "docs/glossary.md"
+    assert gfc.main([str(p)]) == 1
+    out = capsys.readouterr().out
+    assert out.count("closes an import cycle") == 1
+    assert f"{root / 'docs/b/glossary.md'}:" in out and " → " in out
+    self_import = composed_repo(tmp_path / "self", {"docs/glossary.md": composed(ALPHA, "imports: glossary.md")})
+    q = self_import / "docs/glossary.md"
+    assert [v.code for v in gfc.validate(q.read_text(encoding="utf-8"), glossary_path=q)[0]] == ["import-cycle"]
+
+
+def test_see_and_reserved_for_resolve_into_imported_glossaries(tmp_path: Path) -> None:
+    target = "### lacey\n```glossary\nreserved-for-target: true\n```\nA sister project.\n"
+    shared = composed(BETA + "\n" + target).replace(
+        "## Reserved Targets\n\nNone.\n", "## Reserved Targets\n\n| Target |\n|---|\n| lacey |\n"
+    )
+    entry_defs = "### alpha\n```glossary\nsee: beta\nreserved-for: lacey\n```\nThe first term.\n"
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(entry_defs, "imports: shared/glossary.md", governs="../"),
+            "docs/shared/glossary.md": shared,
+        },
+    )
+    p = root / "docs/glossary.md"
+    assert gfc.validate(p.read_text(encoding="utf-8"), glossary_path=p)[0] == []
+    # Without the import the same fields dangle.
+    alone = composed(entry_defs)
+    assert set(codes(alone)) == {"field-see-unresolved", "field-reserved-for-unresolved"}
+
+
+def test_imported_glossary_cannot_reference_its_importer(tmp_path: Path) -> None:
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: shared/glossary.md", governs="../"),
+            "docs/shared/glossary.md": composed("### beta\n```glossary\nsee: alpha\n```\nThe second term.\n"),
+        },
+    )
+    p = root / "docs/glossary.md"
+    violations, _w, _c = gfc.validate(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert [(v.code, v.path) for v in violations] == [("field-see-unresolved", root / "docs/shared/glossary.md")]
+
+
+def test_term_defined_twice_across_the_import_graph(tmp_path: Path) -> None:
+    # Load-bearing: one entry per term across a composed glossary.
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: a/glossary.md, b/glossary.md", governs="../"),
+            "docs/a/glossary.md": composed("### Alpha\nAgain.\n\n" + BETA),
+            "docs/b/glossary.md": composed(BETA),
+        },
+    )
+    p = root / "docs/glossary.md"
+    violations, _w, _c = gfc.validate(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert [(v.code, v.path) for v in violations] == [
+        ("import-duplicate-term", root / "docs/a/glossary.md"),
+        ("import-duplicate-term", root / "docs/b/glossary.md"),
+    ]
+    assert f"already defined at {p}:" in violations[0].msg
+    assert f"already defined at {root / 'docs/a/glossary.md'}:" in violations[1].msg
+    # Each imported glossary is valid on its own: the clash exists only from the importer's side.
+    a = root / "docs/a/glossary.md"
+    assert gfc.validate(a.read_text(encoding="utf-8"), glossary_path=a)[0] == []
+
+
+def test_fix_hint_and_summary_name_the_imported_file(tmp_path: Path, capsys) -> None:
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: shared/glossary.md", governs="../"),
+            "docs/shared/glossary.md": composed(BETA, source_of_truth=False),
+        },
+    )
+    p = root / "docs/glossary.md"
+    shared = root / "docs/shared/glossary.md"
+    assert gfc.main([str(p)]) == 0  # a warning does not fail the check
+    out = capsys.readouterr().out
+    assert f"{shared}: warning: " in out
+    assert f"`glossarian-fix {shared}` would add" in out
+    assert out.rstrip().endswith(f"1 issue can be repaired automatically: run `glossarian-fix {shared}`")
+
+
+def test_imported_glossary_is_checked_against_its_own_location(tmp_path: Path) -> None:
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: shared/glossary.md", governs="../"),
+            "docs/shared/glossary.md": composed(BETA, governs="../../../"),  # escapes the repository
+        },
+    )
+    p = root / "docs/glossary.md"
+    violations, _w, _c = gfc.validate(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert [(v.code, v.path) for v in violations] == [("governs-invalid", root / "docs/shared/glossary.md")]
+
+
+def test_check_reads_imports_and_writes_nothing(tmp_path: Path) -> None:
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: shared/glossary.md", governs="../"),
+            "docs/shared/glossary.md": composed("### beta\n"),
+        },
+    )
+    before = {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
+    gfc.main([str(root / "docs/glossary.md"), "--quiet"])
+    assert before == {f: f.read_bytes() for f in root.rglob("*") if f.is_file()}
+
+
+def test_diamond_import_is_not_a_duplicate_definition(tmp_path: Path) -> None:
+    # The shared glossary is reached by two routes and loaded once: its terms are defined once.
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: a/glossary.md", "imports: b/glossary.md", governs="../"),
+            "docs/a/glossary.md": composed(BETA, "imports: ../shared/glossary.md"),
+            "docs/b/glossary.md": composed("### gamma\nThird.\n", "imports: ../shared/glossary.md"),
+            "docs/shared/glossary.md": composed("### delta\nFourth.\n"),
+        },
+    )
+    p = root / "docs/glossary.md"
+    reports = gfc.validate_tree(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert [len(r.violations) for r in reports] == [0, 0, 0, 0]
+    assert [r.path.parent.name for r in reports] == ["docs", "a", "shared", "b"]
+
+
+def test_cycle_through_in_memory_entry_text(tmp_path: Path) -> None:
+    # The entry's text is passed in (as glossarian-fix does); on disk the entry has no imports.
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, governs="../"),
+            "docs/a/glossary.md": composed(
+                "### beta\n```glossary\nsee: alpha\n```\nSecond.\n", "imports: ../glossary.md"
+            ),
+        },
+    )
+    p = root / "docs/glossary.md"
+    text = composed(ALPHA, "imports: a/glossary.md", governs="../")
+    violations, _w, count = gfc.validate(text, glossary_path=p)
+    assert count == 1
+    # The cycle is reported once, in the glossary that closes it; and even inside a cycle an
+    # imported glossary cannot `see` a term of the glossary that imports it (rule 5c).
+    assert sorted((v.code, v.path) for v in violations) == [
+        ("field-see-unresolved", root / "docs/a/glossary.md"),
+        ("import-cycle", root / "docs/a/glossary.md"),
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# v7 — imported glossaries named `<name>_glossary.md`, sharing one directory   #
+# --------------------------------------------------------------------------- #
+
+
+def test_named_glossaries_in_one_directory_are_validated_as_one_graph(tmp_path: Path, capsys) -> None:
+    # `see` in the entry resolves in a glossary two imports down; both imports sit in docs/glossary/.
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(
+                "### alpha\n```glossary\nsee: gamma\n```\nThe first term.\n",
+                "imports: glossary/payments_glossary.md",
+                governs="../",
+            ),
+            "docs/glossary/payments_glossary.md": composed(BETA, "imports: iso8583_glossary.md"),
+            "docs/glossary/iso8583_glossary.md": composed("### gamma\nThe third term.\n"),
+        },
+    )
+    p = root / "docs/glossary.md"
+    assert gfc.main([str(p)]) == 0
+    assert capsys.readouterr().out == f"OK: {p} — 1 definition entry (+ 2 in 2 imported glossaries)\n"
+    # Each file is also a valid glossary by itself.
+    assert gfc.main([str(root / "docs/glossary/payments_glossary.md"), "--quiet"]) == 0
+    assert gfc.main([str(root / "docs/glossary/iso8583_glossary.md"), "--quiet"]) == 0
+
+
+def test_duplicate_term_and_cycle_between_named_glossaries_in_one_directory(tmp_path: Path) -> None:
+    # Load-bearing: one entry per term, and no cycle, whatever the files are called.
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(
+                ALPHA, "imports: glossary/a_glossary.md", "imports: glossary/b_glossary.md", governs="../"
+            ),
+            "docs/glossary/a_glossary.md": composed(BETA, "imports: b_glossary.md"),
+            "docs/glossary/b_glossary.md": composed("### Alpha\nAgain.\n", "imports: a_glossary.md"),
+        },
+    )
+    p = root / "docs/glossary.md"
+    violations, _w, _c = gfc.validate(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert sorted((v.code, v.path) for v in violations) == [
+        ("import-cycle", root / "docs/glossary/b_glossary.md"),
+        ("import-duplicate-term", root / "docs/glossary/b_glossary.md"),
+    ]
+
+
+def test_import_of_a_file_with_no_glossary_name_is_import_invalid(tmp_path: Path) -> None:
+    root = composed_repo(
+        tmp_path,
+        {
+            "docs/glossary.md": composed(ALPHA, "imports: glossary/payments.md", governs="../"),
+            "docs/glossary/payments.md": composed(BETA),
+        },
+    )
+    p = root / "docs/glossary.md"
+    violations, _w, _c = gfc.validate(p.read_text(encoding="utf-8"), glossary_path=p)
+    assert [v.code for v in violations] == ["import-invalid"]
+    assert "must name a file called `glossary.md` or `<name>_glossary.md`" in violations[0].msg
